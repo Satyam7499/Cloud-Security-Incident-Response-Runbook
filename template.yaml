@@ -1,0 +1,447 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Cloud incident response lab. Provisions intentionally vulnerable resources (S3 bucket without
+  Block Public Access, a lab security group), EventBridge detection of suspicious API calls,
+  an encrypted SNS alert topic, an alerting Lambda and two auto-remediation playbook Lambdas.
+  Deploy in a sandbox account only. Package with 'aws cloudformation package' (see scripts/deploy.sh).
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Address that receives incident alerts (a confirmation email is sent).
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the lab security group.
+  AutoRemediate:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: 'true = playbooks contain threats automatically; false = alert only (detect-only mode).'
+  CreateTrail:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Create a CloudTrail trail with S3 data events for the lab bucket (needed for forensics).
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [7, 14, 30, 90, 365]
+
+Conditions:
+  CreateTrailCondition: !Equals [!Ref CreateTrail, 'true']
+
+Resources:
+  # ------------------------------------------------------------------ vulnerable lab resources
+  VulnerableBucket:                      # INTENTIONALLY weak: Block Public Access is switched off
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+      Tags:
+        - {Key: Purpose, Value: ir-lab-vulnerable-resource}
+
+  LabTargetSecurityGroup:                # starts clean; scripts/simulate_incident.py opens it up
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: IR lab target security group (no ingress at creation)
+      VpcId: !Ref VpcId
+      Tags:
+        - {Key: Purpose, Value: ir-lab-vulnerable-resource}
+
+  # ------------------------------------------------------------------ evidence + audit storage
+  EvidenceBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      VersioningConfiguration: {Status: Enabled}
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  EvidenceBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref EvidenceBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt EvidenceBucket.Arn, !Sub '${EvidenceBucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: 's3:GetBucketAcl'
+            Resource: !GetAtt EvidenceBucket.Arn
+            Condition:
+              StringEquals:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-trail'
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: 's3:PutObject'
+            Resource: !Sub '${EvidenceBucket.Arn}/cloudtrail/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                's3:x-amz-acl': bucket-owner-full-control
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-trail'
+
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    Condition: CreateTrailCondition
+    DependsOn: EvidenceBucketPolicy
+    Properties:
+      TrailName: !Sub '${AWS::StackName}-trail'
+      S3BucketName: !Ref EvidenceBucket
+      S3KeyPrefix: cloudtrail
+      IsLogging: true
+      EnableLogFileValidation: true
+      IncludeGlobalServiceEvents: true
+      IsMultiRegionTrail: false
+      EventSelectors:
+        - ReadWriteType: All
+          IncludeManagementEvents: true
+          DataResources:
+            - Type: AWS::S3::Object
+              Values: [!Sub '${VulnerableBucket.Arn}/']
+
+  # ------------------------------------------------------------------ alerting
+  AlertKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Encrypts the incident alert SNS topic
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountAdmin
+            Effect: Allow
+            Principal: {AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'}
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: {Service: cloudwatch.amazonaws.com}
+            Action: ['kms:Decrypt', 'kms:GenerateDataKey*']
+            Resource: '*'
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Cloud IR Alerts
+      KmsMasterKeyId: !Ref AlertKey
+      Subscription:
+        - {Protocol: email, Endpoint: !Ref AlertEmail}
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: {Service: cloudwatch.amazonaws.com}
+            Action: 'sns:Publish'
+            Resource: !Ref AlertTopic
+            Condition: {StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}}
+
+  # ------------------------------------------------------------------ Lambda: logs and roles
+  AlertLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-alert-handler'
+      RetentionInDays: !Ref LogRetentionDays
+  S3PlaybookLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-remediate-s3-public'
+      RetentionInDays: !Ref LogRetentionDays
+  SgPlaybookLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-remediate-open-sg'
+      RetentionInDays: !Ref LogRetentionDays
+
+  AlertRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-alert-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      Policies:
+        - PolicyName: alert
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !Sub '${AlertLogGroup.Arn}:*'
+              - Effect: Allow
+                Action: 'sns:Publish'
+                Resource: !Ref AlertTopic
+              - Effect: Allow
+                Action: ['kms:GenerateDataKey', 'kms:Decrypt']
+                Resource: !GetAtt AlertKey.Arn
+
+  S3PlaybookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-playbook-s3'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      Policies:
+        - PolicyName: remediate-s3
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !Sub '${S3PlaybookLogGroup.Arn}:*'
+              - Effect: Allow                       # any bucket in the account may need containment
+                Action: ['s3:GetBucketPolicy', 's3:GetBucketPolicyStatus', 's3:GetBucketAcl',
+                         's3:GetBucketPublicAccessBlock', 's3:PutBucketPublicAccessBlock',
+                         's3:GetBucketTagging', 's3:PutBucketTagging']
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::*'
+              - Effect: Allow
+                Action: 's3:PutObject'
+                Resource: !Sub '${EvidenceBucket.Arn}/evidence/*'
+              - Effect: Allow
+                Action: 'sns:Publish'
+                Resource: !Ref AlertTopic
+              - Effect: Allow
+                Action: ['kms:GenerateDataKey', 'kms:Decrypt']
+                Resource: !GetAtt AlertKey.Arn
+
+  SgPlaybookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-playbook-sg'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      Policies:
+        - PolicyName: remediate-sg
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !Sub '${SgPlaybookLogGroup.Arn}:*'
+              - Effect: Allow
+                Action: 'ec2:DescribeSecurityGroups'      # describe actions do not support resource-level scoping
+                Resource: '*'
+              - Effect: Allow
+                Action: 'ec2:RevokeSecurityGroupIngress'
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+              - Effect: Allow
+                Action: 's3:PutObject'
+                Resource: !Sub '${EvidenceBucket.Arn}/evidence/*'
+              - Effect: Allow
+                Action: 'sns:Publish'
+                Resource: !Ref AlertTopic
+              - Effect: Allow
+                Action: ['kms:GenerateDataKey', 'kms:Decrypt']
+                Resource: !GetAtt AlertKey.Arn
+
+  # ------------------------------------------------------------------ Lambda functions
+  AlertFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: AlertLogGroup
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-alert-handler'
+      Description: Enriches suspicious API calls and publishes SNS alerts
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: alert_handler.handler
+      Code: ./src
+      Role: !GetAtt AlertRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref AlertTopic
+          IGNORE_ACTOR_FRAGMENT: !Sub 'assumed-role/${AWS::StackName}-playbook-'
+
+  S3PlaybookFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: S3PlaybookLogGroup
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-remediate-s3-public'
+      Description: 'Playbook: enable Block Public Access on exposed buckets'
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: remediate_s3_public.handler
+      Code: ./src
+      Role: !GetAtt S3PlaybookRole.Arn
+      Timeout: 60
+      MemorySize: 128
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref AlertTopic
+          EVIDENCE_BUCKET: !Ref EvidenceBucket
+          AUTO_REMEDIATE: !Ref AutoRemediate
+          IGNORE_ACTOR_FRAGMENT: !Sub 'assumed-role/${AWS::StackName}-playbook-'
+
+  SgPlaybookFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: SgPlaybookLogGroup
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-remediate-open-sg'
+      Description: 'Playbook: revoke world-open ingress on sensitive ports'
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: remediate_open_sg.handler
+      Code: ./src
+      Role: !GetAtt SgPlaybookRole.Arn
+      Timeout: 60
+      MemorySize: 128
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref AlertTopic
+          EVIDENCE_BUCKET: !Ref EvidenceBucket
+          AUTO_REMEDIATE: !Ref AutoRemediate
+          IGNORE_ACTOR_FRAGMENT: !Sub 'assumed-role/${AWS::StackName}-playbook-'
+
+  # ------------------------------------------------------------------ EventBridge detection
+  DetectionRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Suspicious API calls -> alert
+      EventPattern:
+        source: [aws.s3, aws.ec2, aws.cloudtrail]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          errorCode: [{exists: false}]
+          eventName:
+            - PutBucketPolicy
+            - PutBucketAcl
+            - PutBucketPublicAccessBlock
+            - DeleteBucketPublicAccessBlock
+            - AuthorizeSecurityGroupIngress
+            - ModifySecurityGroupRules
+            - StopLogging
+            - DeleteTrail
+      Targets:
+        - {Id: alert, Arn: !GetAtt AlertFunction.Arn}
+
+  S3PlaybookRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: S3 exposure changes -> containment playbook
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          errorCode: [{exists: false}]
+          eventName: [PutBucketPolicy, PutBucketAcl, PutBucketPublicAccessBlock, DeleteBucketPublicAccessBlock]
+      Targets:
+        - {Id: s3-playbook, Arn: !GetAtt S3PlaybookFunction.Arn}
+
+  SgPlaybookRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Security group ingress changes -> containment playbook
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          errorCode: [{exists: false}]
+          eventName: [AuthorizeSecurityGroupIngress, ModifySecurityGroupRules]
+      Targets:
+        - {Id: sg-playbook, Arn: !GetAtt SgPlaybookFunction.Arn}
+
+  AlertInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertFunction
+      Action: 'lambda:InvokeFunction'
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DetectionRule.Arn
+  S3PlaybookInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref S3PlaybookFunction
+      Action: 'lambda:InvokeFunction'
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3PlaybookRule.Arn
+  SgPlaybookInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SgPlaybookFunction
+      Action: 'lambda:InvokeFunction'
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SgPlaybookRule.Arn
+
+  # ------------------------------------------------------------------ automation-failure alarms
+  S3PlaybookErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: S3 playbook crashed. Follow manual-intervention.md section 1.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref S3PlaybookFunction}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  SgPlaybookErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Security group playbook crashed. Follow manual-intervention.md section 2.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref SgPlaybookFunction}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  AlertErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Alert function failing, detections may be silent. Check CloudWatch Logs.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref AlertFunction}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+Outputs:
+  AlertTopicArn: {Value: !Ref AlertTopic}
+  VulnerableBucketName: {Value: !Ref VulnerableBucket}
+  LabSecurityGroupId: {Value: !GetAtt LabTargetSecurityGroup.GroupId}
+  EvidenceBucketName: {Value: !Ref EvidenceBucket}
+  S3PlaybookFunctionName: {Value: !Ref S3PlaybookFunction}
+  SgPlaybookFunctionName: {Value: !Ref SgPlaybookFunction}
